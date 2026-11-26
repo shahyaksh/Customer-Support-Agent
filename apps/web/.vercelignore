@@ -1,0 +1,5 @@
+# Never upload local env files: .env.local points NEXT_PUBLIC_API_URL at localhost and `next build` would bake it in
+.env*
+node_modules
+.next
+.next-dev
