@@ -1,0 +1,64 @@
+[project]
+name = "support-api"
+version = "0.1.0"
+description = "Customer-support agent brain: FastAPI + LangGraph (chat SSE + voice turns)"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "sse-starlette>=3.0",
+  "pydantic>=2.9",
+  "pydantic-settings>=2.6",
+  "httpx>=0.27",
+  "langgraph>=1.2",
+  "langgraph-checkpoint-postgres>=3.0",
+  "langchain-core>=1.0",
+  "langchain-groq>=1.2",
+  "langchain-google-genai>=4.0",
+  "langchain-text-splitters>=1.0",
+  "google-genai>=3.2",
+  "groq>=1.0",
+  "psycopg[binary,pool]>=3.2",
+  "pgvector>=0.3",
+  "fastembed>=0.9",
+  "tiktoken>=0.8",
+  "tenacity>=9.0",
+  "purgatory>=3.0",
+  "slowapi>=0.1.9",
+  "python-frontmatter>=1.1",
+  "pyyaml>=6.0",
+  "websockets>=13",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.7", "pyrefly>=1.5"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]  # explicit, so results don't drift with ruff's evolving defaults
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]  # typographic characters (→ … –) are intentional in prose and labels
+
+# Editor type checkers: always resolve imports from this service's own venv, even when a
+# Conda base env is active (each service has its own .venv, so a single global interpreter
+# picker can't serve both).
+[tool.pyrefly]
+python-interpreter-path = ".venv/bin/python"
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
