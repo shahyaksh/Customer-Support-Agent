@@ -1,0 +1,152 @@
+# CI on every push and pull request; CD to Vercel production when main is green.
+#
+# One-time setup (see README → Deploy):
+#   secrets  VERCEL_TOKEN            Vercel access token
+#            DATABASE_URL_DIRECT     Neon direct (non-pooled) URL, used to load the policy corpus
+#   vars     VERCEL_ORG_ID           Vercel team/user id
+#            VERCEL_API_PROJECT_ID   Vercel project for services/api (FastAPI)
+#            VERCEL_WEB_PROJECT_ID   Vercel project for apps/web (Next.js)
+#            API_URL                 the API's production URL, for the smoke test
+#            WEB_URL                 the web app's production URL, shown on the deployment
+# Until VERCEL_API_PROJECT_ID is set, the deploy job is skipped and only CI runs.
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      reload_corpus:
+        description: Reload the policy corpus into Postgres before deploying
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  VERCEL_CLI: vercel@66.6.0
+
+jobs:
+  api:
+    name: API · lint, types, tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: services/api/pyproject.toml
+      - name: Install
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --quiet --upgrade pip
+          .venv/bin/pip install --quiet -e ".[dev]"
+      - name: Lint
+        run: .venv/bin/ruff check app tests evals
+      - name: Type-check
+        run: .venv/bin/pyrefly check
+      - name: Test
+        run: .venv/bin/python -m pytest -q
+
+  web:
+    name: Web · lint, build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - name: Build
+        run: npm run build
+        env:
+          NEXT_PUBLIC_API_URL: https://api.example.invalid
+
+  deploy:
+    name: Deploy to Vercel
+    needs: [api, web]
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+      vars.VERCEL_API_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.WEB_URL }}
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false  # never cut a deployment off half way
+    env:
+      VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # to see which files this push changed
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the Vercel CLI
+        run: npm install --global "$VERCEL_CLI"
+
+      - name: Did the policy corpus change?
+        id: corpus
+        run: |
+          if [ "${{ inputs.reload_corpus }}" = "true" ]; then echo "reload=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          before="${{ github.event.before }}"
+          if [ -z "$before" ] || ! git cat-file -e "$before" 2>/dev/null; then echo "reload=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if git diff --name-only "$before" "${{ github.sha }}" |
+            grep -qE '^services/api/(data/policies/|app/rag/(chunking|embed|store|ingest)\.py)'; then
+            echo "reload=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "reload=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.corpus.outputs.reload == 'true'
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: services/api/pyproject.toml
+      - name: Reload the policy corpus (chunk → embed → replace in one transaction)
+        if: steps.corpus.outputs.reload == 'true'
+        working-directory: services/api
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --quiet -e .
+          .venv/bin/python -m app.rag.ingest
+
+      - name: Deploy the API
+        working-directory: services/api
+        env:
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_API_PROJECT_ID }}
+        run: vercel deploy --prod --yes --token "$VERCEL_TOKEN"
+
+      - name: Deploy the web app
+        working-directory: apps/web
+        env:
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_WEB_PROJECT_ID }}
+        run: vercel deploy --prod --yes --token "$VERCEL_TOKEN"
+
+      - name: Smoke test
+        env:
+          API_URL: ${{ vars.API_URL }}
+        run: |
+          curl -fsS --retry 6 --retry-delay 10 --retry-all-errors "$API_URL/healthz"
+          echo
