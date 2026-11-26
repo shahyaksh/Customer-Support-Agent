@@ -18,16 +18,16 @@ A customer-support AI agent with **streaming chat** and **live voice** that shar
 | Tools | `verify_identity` → `get_subscription` → `get_contract_status` → `get_incident_history` → `search_policies` (tier-filtered) → `execute_action` (credit, refund, callback, 2FA reset, payment link) · `create_handoff_ticket` |
 | Resilience | Timeouts, jittered retries, circuit breaker, model/provider failover, **free-tier quota budgeting**, keyword-search fallback, idempotent actions. A **Chaos menu** injects each failure live |
 | Observability | Waterfall of spans (OpenTelemetry GenAI attribute names), the exact masked prompt, Decision 1 probabilities against thresholds, retrieval scores, tokens, TTFT, cost, voice latencies, live quota usage |
-| Cost | $0: Gemini and Groq free tiers, Deepgram signup credit, Neon free tier, and Vercel Hobby for both the web app and the API |
+| Cost | $0: Gemini and Groq free tiers, Deepgram signup credit, Neon free tier, and one Cloud Run service inside Google Cloud's Always Free tier (CI/CD on GitHub Actions, free for public repos) |
 
 ## Architecture
 
 ```
- Browser · Next.js (Vercel) ── useChat · voice dock (AudioWorklet mic, Web Audio playback) · observability drawer
+ Browser · Next.js UI (static, served by the API) ── useChat · voice dock (AudioWorklet mic, Web Audio playback) · drawer
    │ ① chat:  POST /v1/chat ───► SSE (AI SDK v7 UI-message stream)
    │ ② voice: WS /v1/voice/ws ⇄ 16 kHz PCM up · 24 kHz PCM, the same UI parts and live captions down
    ▼
- FastAPI brain (Vercel Python function, Fluid compute)
+ FastAPI brain (one Cloud Run service: one container serves the UI and the API)
    LangGraph · tools · RAG · guardrails · tracer · quota budget · voice pipeline
    │      ├─► Deepgram Flux  wss://api.deepgram.com/v2/listen  (speech-to-text · end-of-turn · start-of-speech)
    │      └─► Deepgram Aura-2 wss://api.deepgram.com/v1/speak (text-to-speech, one flush per sentence)
@@ -138,7 +138,7 @@ The evals changed the design three times:
 - **Why our own pipeline, and only one model.** The voice layer went through three designs:
   1. A LiveKit Agents worker, which needed its own always-on service (about $31–36 a month of credit).
   2. Deepgram's Voice Agent API. Locally its managed LLM relayed each turn to the brain, and with its own context it **invented caller turns** ("My account number is AC123456", a made-up email). It also once told a caller **"Your contract renewal is being processed"** before anyone had done anything.
-  3. Now: the API drives Deepgram's streaming speech-to-text (Flux) and text-to-speech (Aura-2) itself. The only words spoken are the brain's, plus a fixed hold message. It runs the same way locally and on Vercel, with no public URL for Deepgram to call back. The browser never holds a Deepgram key.
+  3. Now: the API drives Deepgram's streaming speech-to-text (Flux) and text-to-speech (Aura-2) itself. The only words spoken are the brain's, plus a fixed hold message. It runs the same way locally and on Cloud Run, with no public URL for Deepgram to call back. The browser never holds a Deepgram key.
 - **Turn-taking:** Flux (`flux-general-en`, `eot_threshold` 0.7) ends turns on meaning, not silence. On a measured utterance Nova-3 split one sentence into three turns, cutting "and my code is…" off the account number; Flux made two natural ones. Its `Update` events give **word-by-word live captions**.
 - **Speaking:** the reply is spoken sentence by sentence as the brain streams it, with one Aura flush per sentence. That lets the server attribute audio to sentences and estimate exactly how much the caller has heard. The hold message ("One moment while I check that.") plays when the first tool starts.
 - **Barge-in:** Flux's `StartOfTurn` while the agent is talking clears Aura's queue and flushes the browser's audio at once. The stored reply is truncated to the sentences the caller heard, except while a confirmation is pending (rewriting state under a LangGraph `interrupt()` would break the resume, and the confirm card shows the full proposal).
@@ -163,7 +163,8 @@ Every turn has a trace. The tracer records spans for each Decision call, LLM att
 - **Calibrated judge plus code over an LLM tool-calling loop.** It is cheaper, faster and auditable, and a typical turn makes one generative call. Groq's gpt-oss native tool calling is also unreliable (no parallel tool calls, reported `tool_use_failed` errors). The planner is still generative for the long tail.
 - **Verify-then-stream for mid-confidence policy answers.** It adds about a second, but unverified policy claims are never shown.
 - **Local ONNX models over hosted embeddings.** Free, deterministic, no rate limits; the cost is about 1.3 GB images and roughly 150 MB of RAM.
-- **Serverless API on Vercel.** It costs nothing and has no server to run. Instances don't share memory, so shared state lives in Postgres: conversations and checkpoints, traces, tickets and Chaos-menu flags. Per-instance state is best-effort: session locks, the quota budget, and the live-call registry that lets a chat reply be spoken on a call. Strict cross-instance locking would need Postgres advisory locks or Redis.
+- **One Cloud Run instance that scales to zero.** It's free, but the first visit after idle waits about 5–10 s while the container starts. `max-instances 1` keeps the in-process state consistent (session locks, the quota budget, and the live-call registry that lets a chat reply be spoken on a call). State that must survive a restart lives in Postgres: conversations and checkpoints, traces, tickets and Chaos-menu flags. Scaling out would need Postgres advisory locks or Redis.
+- **The UI served by the API's container rather than a CDN.** One service, one URL, no cross-origin setup, and one deploy. A CDN would make the first page load instant while the API wakes, at the cost of a second host.
 - **Cascaded voice (STT → brain → TTS) over speech-to-speech.** It shares one brain, one memory and per-stage metrics, at the cost of multi-second turns on tool-heavy requests versus sub-second for speech-to-speech models. The spoken filler covers the gap.
 - **Our own voice pipeline over a managed voice agent.** A managed agent is less code, but its own LLM has its own context and can say things the brain never decided. Owning turn-taking costs about 300 lines (`app/voice.py`) and buys one source of truth, word-by-word captions, and the same behaviour locally and in production.
 - **Quota budgeting on our side.** The budget is per instance. Another process sharing the key (an eval run, a laptop) is handled by the 429 cooldown, not prevented.
@@ -183,30 +184,43 @@ cd apps/web && npm install && npm run dev  # http://localhost:3000 (apps/web/.en
 
 Voice works the same locally as deployed (the API calls Deepgram; nothing calls back). Allow the microphone and, ideally, use headphones.
 
+To run the production image (UI and API in one container) against the local Postgres:
+
+```bash
+docker build -t support-agent .
+docker run -p 8080:8080 --env-file .env \
+  -e DATABASE_URL=postgresql://support:support@host.docker.internal:5432/support support-agent   # http://localhost:8080
+```
+
 Quality gates:
 - `services/api`: `pytest` (72 tests: chunking, domain rules, gate, playbooks, quota, full agent flows, conversational turns, tickets and the voice pipeline with fake sockets), `ruff check app tests evals`, `pyrefly check`.
 - `apps/web`: `npm run lint && npm run build`.
 
-## Deploy (Vercel + Neon, $0)
+## Deploy (Cloud Run + Neon, $0)
 
-Both halves run on Vercel's free Hobby plan: `apps/web` as a Next.js project, and `services/api` as one Python (FastAPI) function on Fluid compute, which also serves the voice WebSocket. Postgres is Neon's free tier.
+The whole app is one container (root `Dockerfile`): the Next.js UI is built to static files and served by the FastAPI brain, with the ONNX models baked in. It runs as a single Cloud Run service. Postgres is Neon's free tier.
 
 **CI/CD** (`.github/workflows/ci-cd.yml`):
 - Every push and pull request runs the API's lint, type check and tests, and the web app's lint and build.
-- A green push to `main` deploys both projects to production with the Vercel CLI, then smoke-tests `/healthz`.
+- A green push to `main` builds the image (on GitHub's runners, cached between runs), pushes it to Artifact Registry, deploys it to Cloud Run, and smoke-tests `/healthz` and the UI.
 - The policy corpus is reloaded when it or the chunker changed. That can also be triggered from **Run workflow**.
+- The workflow signs in to Google Cloud with Workload Identity Federation: short-lived tokens, valid for this repository's `main` branch only. No long-lived key exists.
 
 One-time setup:
-1. **Neon:** create a project. The pooled URL is the API's `DATABASE_URL`, and the direct URL is the `DATABASE_URL_DIRECT` secret used to load the corpus.
-2. **Vercel:** create two projects (the API from `services/api`, the web app from `apps/web`) and set their environment variables.
-   - API: `GOOGLE_API_KEY`, `DEEPGRAM_API_KEY`, `DATABASE_URL`, `ALLOWED_ORIGINS=<web URL>`, `VOICE_MAX_SECONDS=290`, `FASTEMBED_CACHE_PATH=/tmp/fastembed`.
-   - Web: `NEXT_PUBLIC_API_URL=<API URL>`.
-3. **GitHub:** add the secrets `VERCEL_TOKEN` and `DATABASE_URL_DIRECT`, and the variables `VERCEL_ORG_ID`, `VERCEL_API_PROJECT_ID`, `VERCEL_WEB_PROJECT_ID`, `API_URL` and `WEB_URL`. Until they exist, only CI runs.
+1. **Neon:** create a project, and put its pooled and direct connection strings in `.env` as `NEON_DATABASE_URL` and `NEON_DATABASE_URL_DIRECT`.
+2. **Google Cloud:** install the gcloud CLI, sign in (`gcloud auth login`), then run `PROJECT=<project-id> ./infra/gcp-bootstrap.sh`. It does the following (values are read from `.env` and never printed):
+   - enables the APIs and creates an Artifact Registry repo that keeps only the 3 newest images;
+   - creates the runtime and deploy service accounts and the Workload Identity Federation link to GitHub;
+   - stores the keys in Secret Manager;
+   - writes the GitHub variables and secret the workflow needs.
+3. Deploy: `gh workflow run ci-cd.yml -f reload_corpus=true`. After that, every green push to `main` deploys.
 
-What Vercel changes:
-- Hobby functions run for at most 300 s, and a WebSocket closes with its function, so voice calls end at 290 s. The dock shows the limit.
-- The ONNX models (152 MB) download to `/tmp` when an instance starts, and the web app pings `/healthz` on load to warm one up. Production dependencies take about 303 MB of the 500 MB Python bundle limit.
-- Instances don't share memory (see Trade-offs). A Dockerfile is kept for container hosts.
+Staying inside the Always Free tier:
+- **Cloud Run:** request-based billing, so CPU is charged only while serving. With scale to zero, 1 vCPU and 2 GiB, the free 180,000 vCPU-seconds and 360,000 GiB-seconds cover about 50 hours of active use a month. An open voice call counts as active the whole time.
+- **No cold starts:** `gh variable set MIN_INSTANCES --body 1` keeps one instance warm, paid from the trial credit (roughly $15–20 a month).
+- **Egress:** the region is `us-east4`, close to Neon's `us-east-1`. The free 1 GB a month of North America egress is about 350 minutes of agent speech.
+- **Secret Manager:** each secret keeps one active version (6 are free).
+- **Artifact Registry:** images share their large layers (dependencies and models), so the 3 kept images stay close to the 0.5 GB free allowance.
 
 ## Limitations and next steps
 
