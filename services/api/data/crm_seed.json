@@ -1,0 +1,99 @@
+{
+  "_note": "Mock CRM. Dates are offsets from today so demo scenarios never go stale. Emails use the reserved .example TLD.",
+  "customers": [
+    {
+      "id": "cus_carol",
+      "name": "Carol Nguyen",
+      "company": "Northwind Labs",
+      "email": "carol@northwind.example",
+      "account_number": "AC-1042",
+      "otp": "427199",
+      "scenario": "Enterprise, active contract, outage last week → SLA credit (verify → subscription → contract → incidents → Enterprise SLA policy → confirm credit)",
+      "subscription": {
+        "tier": "enterprise", "status": "active", "billing_cycle": "annual", "seats": 120,
+        "monthly_fee": 4800, "last_charge_days_ago": 149, "last_charge_amount": 57600,
+        "renewal_in_days": 216, "payment_status": "paid", "past_due_days": 0, "sso_enforced": true
+      },
+      "contract": {
+        "contract_id": "ENT-2025-0187", "status": "active", "sla_uptime": 99.95,
+        "start_days_ago": 149, "end_in_days": 216, "grace_days": 30, "auto_renew": true,
+        "account_manager": "Jordan Lee"
+      },
+      "incidents": [
+        {"id": "INC-5521", "days_ago": 8, "duration_minutes": 79, "measured_uptime": 99.82,
+         "summary": "API gateway outage in us-east (79 minutes)"}
+      ]
+    },
+    {
+      "id": "cus_bob",
+      "name": "Bob Martinez",
+      "company": "Martinez Design Co",
+      "email": "bob@martinezdesign.example",
+      "account_number": "AC-2088",
+      "otp": "615032",
+      "scenario": "Pro monthly, charged 5 days ago → refund within the 14-day window (confirm refund)",
+      "subscription": {
+        "tier": "pro", "status": "active", "billing_cycle": "monthly", "seats": 5,
+        "monthly_fee": 245, "last_charge_days_ago": 5, "last_charge_amount": 245,
+        "renewal_in_days": 25, "payment_status": "paid", "past_due_days": 0, "sso_enforced": false
+      },
+      "contract": null,
+      "incidents": []
+    },
+    {
+      "id": "cus_alice",
+      "name": "Alice Kim",
+      "company": null,
+      "email": "alice@kimstudio.example",
+      "account_number": "AC-3117",
+      "otp": "902846",
+      "scenario": "Free plan → asks about SLA credits → not eligible, upgrade guidance",
+      "subscription": {
+        "tier": "free", "status": "active", "billing_cycle": null, "seats": 2,
+        "monthly_fee": 0, "last_charge_days_ago": null, "last_charge_amount": 0,
+        "renewal_in_days": null, "payment_status": "n/a", "past_due_days": 0, "sso_enforced": false
+      },
+      "contract": null,
+      "incidents": [
+        {"id": "INC-5521", "days_ago": 8, "duration_minutes": 79, "measured_uptime": 99.82,
+         "summary": "API gateway outage in us-east (79 minutes)"}
+      ]
+    },
+    {
+      "id": "cus_dan",
+      "name": "Dan Okafor",
+      "company": "Okafor Logistics",
+      "email": "dan@okaforlogistics.example",
+      "account_number": "AC-4256",
+      "otp": "338271",
+      "scenario": "Enterprise contract expired 10 days ago (grace period) → renewal → schedule account-manager callback",
+      "subscription": {
+        "tier": "enterprise", "status": "active", "billing_cycle": "annual", "seats": 40,
+        "monthly_fee": 1600, "last_charge_days_ago": 375, "last_charge_amount": 19200,
+        "renewal_in_days": null, "payment_status": "paid", "past_due_days": 0, "sso_enforced": false
+      },
+      "contract": {
+        "contract_id": "ENT-2024-0412", "status": "expired", "sla_uptime": 99.95,
+        "start_days_ago": 375, "end_in_days": -10, "grace_days": 30, "auto_renew": false,
+        "account_manager": "Maya Fischer"
+      },
+      "incidents": []
+    },
+    {
+      "id": "cus_eve",
+      "name": "Eve Rossi",
+      "company": "Rossi Analytics",
+      "email": "eve@rossianalytics.example",
+      "account_number": "AC-5390",
+      "otp": "771405",
+      "scenario": "Pro, payment failed 9 days ago → restricted (read-only) → send secure payment-update link",
+      "subscription": {
+        "tier": "pro", "status": "past_due", "billing_cycle": "monthly", "seats": 8,
+        "monthly_fee": 392, "last_charge_days_ago": 39, "last_charge_amount": 392,
+        "renewal_in_days": -9, "payment_status": "failed", "past_due_days": 9, "sso_enforced": false
+      },
+      "contract": null,
+      "incidents": []
+    }
+  ]
+}
