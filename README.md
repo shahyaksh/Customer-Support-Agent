@@ -18,7 +18,7 @@ A customer-support AI agent with **streaming chat** and **live voice** that shar
 | Tools | `verify_identity` → `get_subscription` → `get_contract_status` → `get_incident_history` → `search_policies` (tier-filtered) → `execute_action` (credit, refund, callback, 2FA reset, payment link) · `create_handoff_ticket` |
 | Resilience | Timeouts, jittered retries, circuit breaker, model/provider failover, **free-tier quota budgeting**, keyword-search fallback, idempotent actions. A **Chaos menu** injects each failure live |
 | Observability | Waterfall of spans (OpenTelemetry GenAI attribute names), the exact masked prompt, Decision 1 probabilities against thresholds, retrieval scores, tokens, TTFT, cost, voice latencies, live quota usage |
-| Cost | $0 out of pocket: Gemini and Groq free tiers, Deepgram signup credit, Neon free, Vercel Hobby, and the GCP trial for hosting |
+| Cost | $0: Gemini and Groq free tiers, Deepgram signup credit, Neon free tier, and Vercel Hobby for both the web app and the API |
 
 ## Architecture
 
@@ -27,7 +27,7 @@ A customer-support AI agent with **streaming chat** and **live voice** that shar
    │ ① chat:  POST /v1/chat ───► SSE (AI SDK v7 UI-message stream)
    │ ② voice: WS /v1/voice/ws ⇄ 16 kHz PCM up · 24 kHz PCM, the same UI parts and live captions down
    ▼
- FastAPI brain (Cloud Run)
+ FastAPI brain (Vercel Python function, Fluid compute)
    LangGraph · tools · RAG · guardrails · tracer · quota budget · voice pipeline
    │      ├─► Deepgram Flux  wss://api.deepgram.com/v2/listen  (speech-to-text · end-of-turn · start-of-speech)
    │      └─► Deepgram Aura-2 wss://api.deepgram.com/v1/speak (text-to-speech, one flush per sentence)
@@ -138,7 +138,7 @@ The evals changed the design three times:
 - **Why our own pipeline, and only one model.** The voice layer went through three designs:
   1. A LiveKit Agents worker, which needed its own always-on service (about $31–36 a month of credit).
   2. Deepgram's Voice Agent API. Locally its managed LLM relayed each turn to the brain, and with its own context it **invented caller turns** ("My account number is AC123456", a made-up email). It also once told a caller **"Your contract renewal is being processed"** before anyone had done anything.
-  3. Now: the API drives Deepgram's streaming speech-to-text (Flux) and text-to-speech (Aura-2) itself. The only words spoken are the brain's, plus a fixed hold message. It runs the same way locally and on Cloud Run, with no public URL for Deepgram to call back. The browser never holds a Deepgram key.
+  3. Now: the API drives Deepgram's streaming speech-to-text (Flux) and text-to-speech (Aura-2) itself. The only words spoken are the brain's, plus a fixed hold message. It runs the same way locally and on Vercel, with no public URL for Deepgram to call back. The browser never holds a Deepgram key.
 - **Turn-taking:** Flux (`flux-general-en`, `eot_threshold` 0.7) ends turns on meaning, not silence. On a measured utterance Nova-3 split one sentence into three turns, cutting "and my code is…" off the account number; Flux made two natural ones. Its `Update` events give **word-by-word live captions**.
 - **Speaking:** the reply is spoken sentence by sentence as the brain streams it, with one Aura flush per sentence. That lets the server attribute audio to sentences and estimate exactly how much the caller has heard. The hold message ("One moment while I check that.") plays when the first tool starts.
 - **Barge-in:** Flux's `StartOfTurn` while the agent is talking clears Aura's queue and flushes the browser's audio at once. The stored reply is truncated to the sentences the caller heard, except while a confirmation is pending (rewriting state under a LangGraph `interrupt()` would break the resume, and the confirm card shows the full proposal).
@@ -163,7 +163,7 @@ Every turn has a trace. The tracer records spans for each Decision call, LLM att
 - **Calibrated judge plus code over an LLM tool-calling loop.** It is cheaper, faster and auditable, and a typical turn makes one generative call. Groq's gpt-oss native tool calling is also unreliable (no parallel tool calls, reported `tool_use_failed` errors). The planner is still generative for the long tail.
 - **Verify-then-stream for mid-confidence policy answers.** It adds about a second, but unverified policy claims are never shown.
 - **Local ONNX models over hosted embeddings.** Free, deterministic, no rate limits; the cost is about 1.3 GB images and roughly 150 MB of RAM.
-- **Single API instance (`max-instances 1`).** Keeps per-session locks, chaos flags and the in-memory turn lock valid. Scaling out would need Postgres advisory locks or Redis.
+- **Serverless API on Vercel.** It costs nothing and has no server to run. Instances don't share memory, so shared state lives in Postgres: conversations and checkpoints, traces, tickets and Chaos-menu flags. Per-instance state is best-effort: session locks, the quota budget, and the live-call registry that lets a chat reply be spoken on a call. Strict cross-instance locking would need Postgres advisory locks or Redis.
 - **Cascaded voice (STT → brain → TTS) over speech-to-speech.** It shares one brain, one memory and per-stage metrics, at the cost of multi-second turns on tool-heavy requests versus sub-second for speech-to-speech models. The spoken filler covers the gap.
 - **Our own voice pipeline over a managed voice agent.** A managed agent is less code, but its own LLM has its own context and can say things the brain never decided. Owning turn-taking costs about 300 lines (`app/voice.py`) and buys one source of truth, word-by-word captions, and the same behaviour locally and in production.
 - **Quota budgeting on our side.** The budget is per instance. Another process sharing the key (an eval run, a laptop) is handled by the 429 cooldown, not prevented.
@@ -187,14 +187,26 @@ Quality gates:
 - `services/api`: `pytest` (72 tests: chunking, domain rules, gate, playbooks, quota, full agent flows, conversational turns, tickets and the voice pipeline with fake sockets), `ruff check app tests evals`, `pyrefly check`.
 - `apps/web`: `npm run lint && npm run build`.
 
-## Deploy
+## Deploy (Vercel + Neon, $0)
 
-1. **Neon:** create a project and use the pooled URL as `DATABASE_URL`. Ingest once with `DATABASE_URL=<direct URL> python -m app.rag.ingest`.
-2. **Google Cloud (trial credits):** run `PROJECT=… ALLOWED_ORIGINS=https://<app>.vercel.app … ./infra/deploy-gcp.sh`.
-   - The brain goes to one always-on Cloud Run service (1 vCPU / 2 GiB, min = max = 1, 3,600 s timeout for SSE and voice): about $20/month.
-   - All secrets live in Secret Manager.
-   - Set a $300 budget with "Promotions" unticked so the alerts track credit burn.
-3. **Vercel:** import the repo with root directory `apps/web` and set `NEXT_PUBLIC_API_URL`.
+Both halves run on Vercel's free Hobby plan: `apps/web` as a Next.js project, and `services/api` as one Python (FastAPI) function on Fluid compute, which also serves the voice WebSocket. Postgres is Neon's free tier.
+
+**CI/CD** (`.github/workflows/ci-cd.yml`):
+- Every push and pull request runs the API's lint, type check and tests, and the web app's lint and build.
+- A green push to `main` deploys both projects to production with the Vercel CLI, then smoke-tests `/healthz`.
+- The policy corpus is reloaded when it or the chunker changed. That can also be triggered from **Run workflow**.
+
+One-time setup:
+1. **Neon:** create a project. The pooled URL is the API's `DATABASE_URL`, and the direct URL is the `DATABASE_URL_DIRECT` secret used to load the corpus.
+2. **Vercel:** create two projects (the API from `services/api`, the web app from `apps/web`) and set their environment variables.
+   - API: `GOOGLE_API_KEY`, `DEEPGRAM_API_KEY`, `DATABASE_URL`, `ALLOWED_ORIGINS=<web URL>`, `VOICE_MAX_SECONDS=290`, `FASTEMBED_CACHE_PATH=/tmp/fastembed`.
+   - Web: `NEXT_PUBLIC_API_URL=<API URL>`.
+3. **GitHub:** add the secrets `VERCEL_TOKEN` and `DATABASE_URL_DIRECT`, and the variables `VERCEL_ORG_ID`, `VERCEL_API_PROJECT_ID`, `VERCEL_WEB_PROJECT_ID`, `API_URL` and `WEB_URL`. Until they exist, only CI runs.
+
+What Vercel changes:
+- Hobby functions run for at most 300 s, and a WebSocket closes with its function, so voice calls end at 290 s. The dock shows the limit.
+- The ONNX models (152 MB) download to `/tmp` when an instance starts, and the web app pings `/healthz` on load to warm one up. Production dependencies take about 303 MB of the 500 MB Python bundle limit.
+- Instances don't share memory (see Trade-offs). A Dockerfile is kept for container hosts.
 
 ## Limitations and next steps
 
