@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from pydantic import BaseModel, Field
@@ -21,7 +22,7 @@ from slowapi.util import get_remote_address
 from sse_starlette.sse import EventSourceResponse
 
 from .agent.graph import Deps, build_graph
-from .config import get_settings
+from .config import SERVICE_DIR, get_settings
 from .crm import CRM
 from .db import close_pool, ensure_schema, get_pool, open_pool
 from .llm.models import model_chain
@@ -149,3 +150,10 @@ async def put_chaos(session_id: str, flags: dict[str, bool]) -> dict[str, bool]:
 @app.get("/v1/demo/personas")
 async def personas(request: Request) -> list[dict[str, Any]]:
     return request.app.state.crm.personas()
+
+
+# The built web UI (static files), copied into the production image. Mounted last, so every API route above wins;
+# in development the UI runs on `next dev` instead and this folder doesn't exist.
+WEB_DIR = SERVICE_DIR / "web"
+if WEB_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")

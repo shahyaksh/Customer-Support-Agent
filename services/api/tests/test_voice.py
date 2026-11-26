@@ -68,8 +68,10 @@ def test_chat_text_is_made_speakable() -> None:
 
 
 def test_origin_check() -> None:
-    assert voice.origin_allowed("http://localhost:3000", S)
-    assert not voice.origin_allowed("https://evil.example", S) and not voice.origin_allowed(None, S)
+    assert voice.origin_allowed("http://localhost:3000", S)  # the dev UI, listed in ALLOWED_ORIGINS
+    assert voice.origin_allowed("https://support-agent-123.a.run.app", S, "support-agent-123.a.run.app")  # same origin
+    assert not voice.origin_allowed("https://evil.example", S, "support-agent-123.a.run.app")
+    assert not voice.origin_allowed(None, S)
 
 
 def test_deepgram_endpoints() -> None:

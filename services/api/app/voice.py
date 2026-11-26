@@ -28,7 +28,7 @@ from collections import Counter, defaultdict
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import WebSocket, WebSocketDisconnect
 from websockets.asyncio.client import connect
@@ -54,8 +54,11 @@ _cut_short: defaultdict[str, list[tuple[str | None, str]]] = defaultdict(list)
 _background: set[asyncio.Task[None]] = set()
 
 
-def origin_allowed(origin: str | None, s: Settings) -> bool:
-    return origin is not None and origin.rstrip("/") in s.cors_origins
+def origin_allowed(origin: str | None, s: Settings, host: str | None = None) -> bool:
+    """The page that opened the socket: one on our own host (the bundled UI), or a listed origin (dev)."""
+    if origin is None:
+        return False
+    return urlsplit(origin).netloc == host or origin.rstrip("/") in s.cors_origins
 
 
 def speakable(text: str) -> str:
@@ -332,7 +335,7 @@ class VoiceCall:
 async def voice_socket(ws: WebSocket, session_id: str, runner: TurnRunner) -> None:
     s = get_settings()
     client_ip = ws.client.host if ws.client else "unknown"
-    if not origin_allowed(ws.headers.get("origin"), s):
+    if not origin_allowed(ws.headers.get("origin"), s, ws.headers.get("host")):
         await ws.close(code=1008, reason="origin not allowed")
         return
     if not (8 <= len(session_id) <= 80) or not session_id.replace("_", "").replace("-", "").isalnum():

@@ -1,6 +1,13 @@
 import type { ChaosFlags, Persona } from "./types";
 
+// Empty (the production image) means the API is on the same origin as the page; dev talks to the local API.
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000").replace(/\/$/, "");
+
+/** WebSocket URL for an API path: ws(s):// on the API's origin, or on the page's own origin in production. */
+export function wsUrl(path: string): string {
+  const base = API_URL || window.location.origin;
+  return `${base.replace(/^http/, "ws")}${path}`;
+}
 
 export type SessionSnapshot = {
   session_id: string;

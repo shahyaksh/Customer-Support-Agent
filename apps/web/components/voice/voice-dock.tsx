@@ -3,7 +3,7 @@
 import type { UIMessageChunk } from "ai";
 import { Headphones, Loader2, Mic, MicOff, PhoneOff, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { API_URL } from "@/lib/api";
+import { wsUrl } from "@/lib/api";
 import { useObs } from "@/lib/store";
 
 type Status = "connecting" | "connected" | "unconfigured" | "busy" | "error" | "ended" | "time_limit";
@@ -294,7 +294,7 @@ export function VoiceDock({
       if (ctx.state !== "running") setNeedsTap(true);
 
       const socket = new WebSocket(
-        `${API_URL.replace(/^http/, "ws")}/v1/voice/ws?session_id=${encodeURIComponent(sessionId)}`,
+        wsUrl(`/v1/voice/ws?session_id=${encodeURIComponent(sessionId)}`),
       );
       ws = socket;
       socket.binaryType = "arraybuffer";
