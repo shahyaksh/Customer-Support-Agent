@@ -218,7 +218,7 @@ One-time setup:
 Staying inside the Always Free tier:
 - **Cloud Run:** request-based billing, so CPU is charged only while serving. With scale to zero, 1 vCPU and 2 GiB, the free 180,000 vCPU-seconds and 360,000 GiB-seconds cover about 50 hours of active use a month. An open voice call counts as active the whole time.
 - **No cold starts:** `gh variable set MIN_INSTANCES --body 1` keeps one instance warm, paid from the trial credit (roughly $15–20 a month).
-- **Egress:** the region is `us-east4`, close to Neon's `us-east-1`. The free 1 GB a month of North America egress is about 350 minutes of agent speech.
+- **Egress:** the region is `us-east5` (Columbus, Ohio), next to the Neon database in AWS `us-east-2` (Ohio). The free 1 GB a month of North America egress is about 350 minutes of agent speech.
 - **Secret Manager:** each secret keeps one active version (6 are free).
 - **Artifact Registry:** images share their large layers (dependencies and models), so the 3 kept images stay close to the 0.5 GB free allowance.
 

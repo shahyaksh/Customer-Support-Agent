@@ -6,7 +6,7 @@ import logging
 from typing import LiteralString, cast
 
 from pgvector.psycopg import register_vector_async
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, ProgrammingError
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -17,7 +17,16 @@ _pool: AsyncConnectionPool | None = None
 
 
 async def _configure(conn: AsyncConnection) -> None:
-    await register_vector_async(conn)
+    """Register pgvector's type on every pooled connection.
+
+    A fresh database (Neon has no init scripts) has no `vector` type yet, and the pool needs a working connection
+    before ensure_schema can create it, so the first connection creates the extension itself.
+    """
+    try:
+        await register_vector_async(conn)
+    except ProgrammingError:  # "vector type not found in the database"
+        await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        await register_vector_async(conn)
 
 
 async def open_pool() -> AsyncConnectionPool | None:

@@ -15,7 +15,7 @@
 set -euo pipefail
 
 : "${PROJECT:?set PROJECT to your Google Cloud project id}"
-REGION="${REGION:-us-east4}"  # Virginia, next to Neon's AWS us-east-1; North America egress is in the free tier
+REGION="${REGION:-us-east5}"  # Columbus, Ohio: next to Neon's AWS us-east-2; North America egress is in the free tier
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT/.env}"
 REPO_SLUG="${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"
