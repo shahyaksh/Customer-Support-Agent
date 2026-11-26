@@ -221,3 +221,37 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ─────────────────────────────────────────────────────────────
+# Project rules (monorepo: services/api is Python, apps/web is Next.js)
+# ─────────────────────────────────────────────────────────────
+
+# The Python template above ignores every `lib/` folder (Python packaging); the web app's source lives in one.
+!apps/web/lib/
+
+# env / secrets: only the template is committed
+.env
+.env.*
+!.env.example
+*.pem
+service-account*.json
+
+# python caches
+.ruff_cache/
+.fastembed_cache/
+
+# node / next
+node_modules/
+.next/
+.next-dev/
+out/
+next-env.d.ts
+*.tsbuildinfo
+.vercel/
+
+# os / editor
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.claude/settings.local.json
