@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     deepgram_listen_model: str = "flux-general-en"  # a Flux model: the pipeline uses its v2 turn events
     deepgram_eot_threshold: float = 0.7             # higher = more patient (0.85 → fewer split turns, ~1 s slower)
     deepgram_tts_model: str = "aura-2-thalia-en"
-    voice_max_seconds: int = 600
+    voice_max_seconds: int = 600  # set to 290 on Vercel: a WebSocket can't outlive the 300 s function limit
     rate_limit_per_minute: int = 30
 
     # gates (calibrated in evals/; see README)

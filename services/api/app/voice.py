@@ -358,7 +358,8 @@ async def voice_socket(ws: WebSocket, session_id: str, runner: TurnRunner) -> No
             _calls[session_id] = call
             greeting_parts = [part async for part in runner.greeting(session_id)]
             greeting = "".join(p["delta"] for p in greeting_parts if p["type"] == "text-delta").strip()
-            await call.to_browser({"type": "status", "status": "connected", "mode": "pipeline"})
+            await call.to_browser({"type": "status", "status": "connected", "mode": "pipeline",
+                                   "max_seconds": s.voice_max_seconds})
             for part in greeting_parts:  # show the spoken greeting in the conversation
                 await call.to_browser({"type": "part", "part": part})
             await call.speak(greeting, "greeting")

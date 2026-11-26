@@ -10,7 +10,7 @@ type Status = "connecting" | "connected" | "unconfigured" | "busy" | "error" | "
 type AgentState = "listening" | "thinking" | "speaking";
 type VoiceEvent = { type: string; [key: string]: unknown };
 type ServerMessage =
-  | { type: "status"; status: Status; mode?: string; detail?: string }
+  | { type: "status"; status: Status; mode?: string; detail?: string; max_seconds?: number }
   | { type: "part"; part: UIMessageChunk }
   | { type: "event"; event: VoiceEvent }
   | { type: "interrupted"; heard: string }
@@ -18,7 +18,7 @@ type ServerMessage =
 
 const INPUT_RATE = 16000; // linear16 sent to Deepgram
 const OUTPUT_RATE = 24000; // linear16 Aura-2 sends back
-const CALL_LIMIT_S = 600; // the API's VOICE_MAX_SECONDS
+const DEFAULT_CALL_LIMIT_S = 600; // until the API says otherwise (its VOICE_MAX_SECONDS)
 const FILLER = "One moment while I check that."; // the API speaks this while tools run (FILLER in app/voice.py)
 const AGENT_BARS = 7;
 const MIC_BARS = 5;
@@ -75,6 +75,7 @@ export function VoiceDock({
   const [status, setStatus] = useState<Status>("connecting");
   const [detail, setDetail] = useState("");
   const [mode, setMode] = useState<string | null>(null);
+  const [limitS, setLimitS] = useState(DEFAULT_CALL_LIMIT_S);
   const [agentState, setAgentState] = useState<AgentState>("listening");
   const [caption, setCaption] = useState<{ who: "you" | "agent"; text: string } | null>(null);
   const [muted, setMuted] = useState(false);
@@ -229,6 +230,7 @@ export function VoiceDock({
           if (message.status === "connected") {
             connected = true;
             setMode(message.mode ?? null);
+            if (message.max_seconds) setLimitS(message.max_seconds);
           } else if (message.detail) {
             setDetail(message.detail);
           }
@@ -376,8 +378,8 @@ export function VoiceDock({
             </div>
             <div className="ml-auto flex items-center gap-2">
               {status === "connected" && (
-                <span className="hidden text-xs tabular-nums text-neutral-400 sm:inline" title="Calls end after 10 minutes">
-                  {mmss(elapsed)} / {mmss(CALL_LIMIT_S)}
+                <span className="hidden text-xs tabular-nums text-neutral-400 sm:inline" title="Calls have a time limit">
+                  {mmss(elapsed)} / {mmss(limitS)}
                 </span>
               )}
               <button
@@ -437,7 +439,8 @@ export function VoiceDock({
             {status === "unconfigured" && "Voice isn't configured on this deployment (no Deepgram key). Chat works the same way."}
             {status === "busy" && "Too many voice calls from this network right now. Try again in a moment, or keep chatting."}
             {status === "error" && `Couldn't start voice: ${detail || "unknown error"}. You can keep chatting.`}
-            {status === "time_limit" && "Calls end after 10 minutes. The conversation continues here in chat."}
+            {status === "time_limit" &&
+              `Calls end after ${Math.round(limitS / 60)} minutes. Start another, or carry on here in chat.`}
             {status === "ended" && "Voice call ended. The conversation continues here in chat."}
           </span>
           <button type="button" onClick={onClose} className="ml-auto rounded-md border px-2.5 py-1 text-xs dark:border-neutral-700">
