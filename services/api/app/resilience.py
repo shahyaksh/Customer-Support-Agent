@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
-from typing import TypeVar
+from dataclasses import asdict, dataclass, fields
+from typing import Any, TypeVar, cast
+
+from psycopg.types.json import Jsonb
+
+from .db import get_pool
+
+log = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -37,6 +44,37 @@ def set_flags(session_id: str, **flags: bool) -> ChaosFlags:
     current.update({k: bool(v) for k, v in flags.items() if k in current})
     _FLAGS[session_id] = ChaosFlags(**current)
     return _FLAGS[session_id]
+
+
+async def load_flags(session_id: str) -> ChaosFlags:
+    """Refresh this instance's copy from Postgres: on serverless hosting the Chaos menu and the next turn can run
+    on different instances. Falls back to the in-process copy without a database."""
+    pool = get_pool()
+    if pool is None:
+        return get_flags(session_id)
+    try:
+        async with pool.connection() as conn:
+            cur = await conn.execute("SELECT flags FROM chaos_flags WHERE session_id = %s", (session_id,))
+            row = cast(dict[str, Any] | None, await cur.fetchone())  # the pool uses dict rows
+    except Exception:  # a fault-injection lookup must never break a real turn
+        log.warning("could not load chaos flags for %s", session_id[-8:], exc_info=True)
+        return get_flags(session_id)
+    known = {f.name for f in fields(ChaosFlags)}
+    stored = dict(row["flags"]) if row else {}
+    _FLAGS[session_id] = ChaosFlags(**{k: bool(v) for k, v in stored.items() if k in known})
+    return _FLAGS[session_id]
+
+
+async def save_flags(session_id: str, **flags: bool) -> ChaosFlags:
+    await load_flags(session_id)
+    updated = set_flags(session_id, **flags)
+    if (pool := get_pool()) is not None:
+        async with pool.connection() as conn:
+            await conn.execute(
+                "INSERT INTO chaos_flags (session_id, flags) VALUES (%s, %s) "
+                "ON CONFLICT (session_id) DO UPDATE SET flags = EXCLUDED.flags, updated_at = now()",
+                (session_id, Jsonb(updated.to_dict())))
+    return updated
 
 
 class ToolError(Exception):

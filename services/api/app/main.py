@@ -27,7 +27,7 @@ from .db import close_pool, ensure_schema, get_pool, open_pool
 from .llm.models import model_chain
 from .llm.quota import status as quota_status
 from .rag.embed import warm_up
-from .resilience import ChaosFlags, get_flags, set_flags
+from .resilience import ChaosFlags, load_flags, save_flags
 from .turns import TurnRequest, TurnRunner
 from .voice import mirror_to_call, voice_socket
 
@@ -135,7 +135,7 @@ async def traces(request: Request, session_id: str) -> list[dict[str, Any]]:
 
 @app.get("/v1/sessions/{session_id}/chaos")
 async def get_chaos(session_id: str) -> dict[str, bool]:
-    return get_flags(session_id).to_dict()
+    return (await load_flags(session_id)).to_dict()
 
 
 @app.put("/v1/sessions/{session_id}/chaos")
@@ -143,7 +143,7 @@ async def put_chaos(session_id: str, flags: dict[str, bool]) -> dict[str, bool]:
     unknown = set(flags) - set(ChaosFlags().to_dict())
     if unknown:
         raise HTTPException(400, f"unknown flags: {sorted(unknown)}")
-    return set_flags(session_id, **flags).to_dict()
+    return (await save_flags(session_id, **flags)).to_dict()
 
 
 @app.get("/v1/demo/personas")

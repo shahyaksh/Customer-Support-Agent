@@ -29,7 +29,7 @@ from .llm.decisions import DECISION_TIMEOUT_S, VOICE_DECISION_TIMEOUT_S
 from .llm.quota import status as quota_status
 from .obs import events
 from .obs.tracer import Trace, current_trace
-from .resilience import get_flags
+from .resilience import get_flags, load_flags
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +74,7 @@ class TurnRunner:
             yield events.error("I'm still working on your previous message; one moment.")
             return
         async with lock:
+            await load_flags(req.session_id)  # Chaos-menu flags may have been set on another instance
             turn_id = f"turn_{uuid.uuid4().hex[:12]}"
             message_id = f"msg_{uuid.uuid4().hex[:12]}"
             trace = Trace(turn_id=turn_id, session_id=req.session_id, channel=req.channel)
@@ -270,7 +271,7 @@ class TurnRunner:
             "customer": values.get("customer"),
             "verification": {"verified": bool(verification.get("verified")), "awaiting": verification.get("awaiting")},
             "pending_confirm": [{**i.value, "interrupt_id": i.id} for i in getattr(snapshot, "interrupts", ())],
-            "chaos": get_flags(session_id).to_dict(),
+            "chaos": (await load_flags(session_id)).to_dict(),
         }
 
     async def traces(self, session_id: str, limit: int = 50) -> list[dict[str, Any]]:

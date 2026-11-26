@@ -51,3 +51,10 @@ CREATE TABLE IF NOT EXISTS turn_traces (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS turn_traces_session ON turn_traces (session_id, created_at);
+
+-- Chaos-menu fault flags per session. Kept in Postgres because serverless instances don't share memory.
+CREATE TABLE IF NOT EXISTS chaos_flags (
+    session_id TEXT PRIMARY KEY,
+    flags      JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
