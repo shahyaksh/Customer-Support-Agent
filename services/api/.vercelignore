@@ -1,8 +1,0 @@
-# Not uploaded to Vercel: local environments, caches, tests and evals
-.env*
-.venv
-**/__pycache__
-.pytest_cache
-.ruff_cache
-tests
-evals

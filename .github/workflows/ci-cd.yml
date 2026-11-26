@@ -1,14 +1,11 @@
-# CI on every push and pull request; CD to Vercel production when main is green.
+# CI on every push and pull request; CD to Google Cloud Run when main is green.
 #
-# One-time setup (see README → Deploy):
-#   secrets  VERCEL_TOKEN            Vercel access token
-#            DATABASE_URL_DIRECT     Neon direct (non-pooled) URL, used to load the policy corpus
-#   vars     VERCEL_ORG_ID           Vercel team/user id
-#            VERCEL_API_PROJECT_ID   Vercel project for services/api (FastAPI)
-#            VERCEL_WEB_PROJECT_ID   Vercel project for apps/web (Next.js)
-#            API_URL                 the API's production URL, for the smoke test
-#            WEB_URL                 the web app's production URL, shown on the deployment
-# Until VERCEL_API_PROJECT_ID is set, the deploy job is skipped and only CI runs.
+# One image serves the whole app (the static Next.js UI and the FastAPI brain) from one Cloud Run service.
+# One-time setup: `PROJECT=<gcp-project> ./infra/gcp-bootstrap.sh` creates the Google Cloud pieces and writes
+# these GitHub settings:
+#   vars     GCP_PROJECT_ID, GCP_REGION, GCP_WIF_PROVIDER, GCP_DEPLOY_SA, GCP_RUNTIME_SA, GCP_SECRETS, MIN_INSTANCES
+#   secrets  DATABASE_URL_DIRECT  (Neon direct URL, used to load the policy corpus)
+# Until GCP_PROJECT_ID is set, the deploy job is skipped and only CI runs.
 name: CI/CD
 
 on:
@@ -28,9 +25,6 @@ permissions:
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  VERCEL_CLI: vercel@66.6.0
 
 jobs:
   api:
@@ -73,36 +67,51 @@ jobs:
           cache-dependency-path: apps/web/package-lock.json
       - run: npm ci
       - run: npm run lint
-      - name: Build
+      - name: Build (static export, as in the image)
         run: npm run build
         env:
-          NEXT_PUBLIC_API_URL: https://api.example.invalid
+          NEXT_PUBLIC_API_URL: ""
 
   deploy:
-    name: Deploy to Vercel
+    name: Deploy to Cloud Run
     needs: [api, web]
     if: >-
       github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
-      vars.VERCEL_API_PROJECT_ID != ''
+      vars.GCP_PROJECT_ID != ''
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # short-lived Google credentials via Workload Identity Federation (no stored key)
     environment:
       name: production
-      url: ${{ vars.WEB_URL }}
+      url: ${{ steps.deploy.outputs.url }}
     concurrency:
       group: deploy-production
       cancel-in-progress: false  # never cut a deployment off half way
     env:
-      VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
-      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      REGION: ${{ vars.GCP_REGION }}
+      SERVICE: support-agent
+      IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/support/app:${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0  # to see which files this push changed
-      - uses: actions/setup-node@v4
+      - uses: google-github-actions/auth@v2
         with:
-          node-version: 22
-      - name: Install the Vercel CLI
-        run: npm install --global "$VERCEL_CLI"
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Log Docker in to Artifact Registry
+        run: gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and push the image (UI + API, models baked in)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Did the policy corpus change?
         id: corpus
@@ -116,37 +125,32 @@ jobs:
           else
             echo "reload=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-python@v5
-        if: steps.corpus.outputs.reload == 'true'
-        with:
-          python-version: "3.13"
-          cache: pip
-          cache-dependency-path: services/api/pyproject.toml
       - name: Reload the policy corpus (chunk → embed → replace in one transaction)
         if: steps.corpus.outputs.reload == 'true'
-        working-directory: services/api
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
+        run: docker run --rm -e DATABASE_URL "$IMAGE" python -m app.rag.ingest
+
+      # Request-based billing (CPU only while serving) and min-instances 0 keep the service inside Cloud Run's
+      # Always Free tier; MIN_INSTANCES=1 trades that for no cold starts. One instance keeps the in-process state
+      # (session locks, quota budget, live calls) consistent; WebSockets and SSE can run up to the 3600 s timeout.
+      - name: Deploy to Cloud Run
+        id: deploy
+        env:
+          MIN_INSTANCES: ${{ vars.MIN_INSTANCES || '0' }}
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --quiet -e .
-          .venv/bin/python -m app.rag.ingest
-
-      - name: Deploy the API
-        working-directory: services/api
-        env:
-          VERCEL_PROJECT_ID: ${{ vars.VERCEL_API_PROJECT_ID }}
-        run: vercel deploy --prod --yes --token "$VERCEL_TOKEN"
-
-      - name: Deploy the web app
-        working-directory: apps/web
-        env:
-          VERCEL_PROJECT_ID: ${{ vars.VERCEL_WEB_PROJECT_ID }}
-        run: vercel deploy --prod --yes --token "$VERCEL_TOKEN"
+          gcloud run deploy "$SERVICE" --image "$IMAGE" --region "$REGION" --quiet \
+            --service-account "${{ vars.GCP_RUNTIME_SA }}" --allow-unauthenticated \
+            --cpu 1 --memory 2Gi --cpu-throttling --cpu-boost --concurrency 50 --timeout 3600 \
+            --min-instances "$MIN_INSTANCES" --max-instances 1 \
+            --set-secrets "${{ vars.GCP_SECRETS }}"
+          echo "url=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')" >> "$GITHUB_OUTPUT"
 
       - name: Smoke test
         env:
-          API_URL: ${{ vars.API_URL }}
+          URL: ${{ steps.deploy.outputs.url }}
         run: |
-          curl -fsS --retry 6 --retry-delay 10 --retry-all-errors "$API_URL/healthz"
+          curl -fsS --retry 6 --retry-delay 10 --retry-all-errors "$URL/healthz"
           echo
+          curl -fsS "$URL/" | grep -q "<title>Acme Cloud Support</title>"
+          echo "UI and API are live at $URL"
