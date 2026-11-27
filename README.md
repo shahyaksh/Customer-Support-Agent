@@ -2,7 +2,7 @@
 
 A customer-support AI agent with **streaming chat** and **live voice** that share one brain and one memory. The agent verifies a customer, checks their subscription, contract and incidents, retrieves the policies that apply to their plan, and executes a simulated action after explicit confirmation. Questions it can't answer from policy are escalated to a human. Every step streams to the UI, with an observability drawer showing traces, model decisions, retrieval scores, tokens and cost.
 
-- **Live demo:** _add URL after deploy_ · **Loom walkthrough:** _add link_
+- **Live demo:** https://18-118-203-51.sslip.io · **Loom walkthrough:** _add link_
 - Try it: open **Demo accounts**, ask _"We had an outage last week. Are we owed service credits?"_, then give `AC-1042` and code `427199` when asked.
 
 ## At a glance
