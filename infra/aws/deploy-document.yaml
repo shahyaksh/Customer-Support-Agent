@@ -1,0 +1,87 @@
+# SSM Command document "support-agent-deploy": the only thing the GitHub deploy role can run on the instance.
+# It takes one parameter, the image to run, and its pattern admits only this account's ECR repo with a full commit
+# sha tag, so nothing else can be passed through to the shell. infra/aws-bootstrap.sh registers it, and every
+# re-run of that script publishes a new default version.
+#
+# Each run is idempotent:
+#   1. On first use it installs Docker and adds a 2 GB swap file. A t3.small has 2 GB of RAM, and the swap is
+#      headroom while a new image starts.
+#   2. It writes the keys from Parameter Store (/support-agent/*) to a root-only env file. The values never
+#      appear in the command output.
+#   3. It pulls the image, replaces the app container and waits for /healthz.
+#   4. It (re)starts Caddy, which gets a Let's Encrypt certificate for <public-ip>.sslip.io and proxies HTTP,
+#      SSE and WebSockets to the app. The browser needs HTTPS for the microphone.
+schemaVersion: "2.2"
+description: Run an image of the customer support agent behind Caddy (HTTPS on <public-ip>.sslip.io).
+parameters:
+  Image:
+    type: String
+    description: ECR image URI of the support-agent repository, tagged with a full commit sha.
+    allowedPattern: '^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/support-agent:[0-9a-f]{40}$'
+mainSteps:
+  - action: aws:runShellScript
+    name: deploy
+    inputs:
+      timeoutSeconds: "900"
+      runCommand:
+        - |
+          #!/bin/bash
+          set -euo pipefail
+          IMAGE='{{ Image }}'
+          REGISTRY="${IMAGE%%/*}"
+          REGION="$(echo "$REGISTRY" | cut -d. -f4)"
+          APP_DIR=/opt/support-agent
+
+          # One-time host setup
+          if ! command -v docker >/dev/null 2>&1; then dnf install -y -q docker; fi
+          systemctl enable --now docker >/dev/null
+          if [ ! -f /swapfile ]; then
+            dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+            chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
+            echo '/swapfile none swap defaults 0 0' >> /etc/fstab
+          fi
+          install -d -m 700 "$APP_DIR"
+
+          # The public address, from the instance metadata (IMDSv2). The Elastic IP keeps it stable.
+          TOKEN="$(curl -fsS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')"
+          IP="$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/public-ipv4)"
+          DOMAIN="${IP//./-}.sslip.io"
+
+          # The keys, decrypted into an env file only root can read
+          umask 077
+          aws ssm get-parameters-by-path --region "$REGION" --path /support-agent --with-decryption \
+            --query 'Parameters[].[Name,Value]' --output text |
+            awk -F '\t' '{ name = $1; sub(".*/", "", name); print name "=" $2 }' > "$APP_DIR/app.env.next"
+          grep -q '^DATABASE_URL=' "$APP_DIR/app.env.next" || { echo "DATABASE_URL missing from /support-agent"; exit 1; }
+          mv "$APP_DIR/app.env.next" "$APP_DIR/app.env"
+          umask 022
+
+          aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REGISTRY" >/dev/null
+          docker pull -q "$IMAGE" >/dev/null
+          docker network inspect support >/dev/null 2>&1 || docker network create support >/dev/null
+
+          # Replace the app in place. This means a few seconds of downtime, and in-process state (live calls, the
+          # quota budget) starts fresh. Conversations live in Postgres, so they carry over.
+          docker rm -f app >/dev/null 2>&1 || true
+          docker run -d --name app --network support --restart unless-stopped \
+            --env-file "$APP_DIR/app.env" -e PORT=8080 -p 127.0.0.1:8080:8080 \
+            --log-opt max-size=10m --log-opt max-file=3 "$IMAGE" >/dev/null
+          for attempt in $(seq 1 90); do
+            if curl -fsS -o /dev/null http://127.0.0.1:8080/healthz; then break; fi
+            if [ "$attempt" = 90 ]; then echo "The app did not become healthy:"; docker logs --tail 60 app; exit 1; fi
+            sleep 2
+          done
+
+          printf '%s {\n\treverse_proxy app:8080\n}\n' "$DOMAIN" > "$APP_DIR/Caddyfile"
+          if [ -n "$(docker ps -q --filter name=^caddy$ --filter status=running)" ]; then
+            docker exec caddy caddy reload --config /etc/caddy/Caddyfile >/dev/null
+          else
+            docker rm -f caddy >/dev/null 2>&1 || true
+            docker run -d --name caddy --network support --restart unless-stopped \
+              -p 80:80 -p 443:443 -p 443:443/udp \
+              -v "$APP_DIR/Caddyfile:/etc/caddy/Caddyfile:ro" -v caddy_data:/data -v caddy_config:/config \
+              --log-opt max-size=10m --log-opt max-file=3 caddy:2.11 >/dev/null
+          fi
+
+          docker image prune -af --filter "until=1h" >/dev/null  # old app images; the running ones are kept
+          echo "Live at https://$DOMAIN running $IMAGE"
