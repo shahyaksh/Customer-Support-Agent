@@ -1,11 +1,10 @@
-# CI on every push and pull request; CD to Google Cloud Run when main is green.
+# CI on every push and pull request; CD to one AWS EC2 instance when main is green.
 #
-# One image serves the whole app (the static Next.js UI and the FastAPI brain) from one Cloud Run service.
-# One-time setup: `PROJECT=<gcp-project> ./infra/gcp-bootstrap.sh` creates the Google Cloud pieces and writes
-# these GitHub settings:
-#   vars     GCP_PROJECT_ID, GCP_REGION, GCP_WIF_PROVIDER, GCP_DEPLOY_SA, GCP_RUNTIME_SA, GCP_SECRETS, MIN_INSTANCES
+# One image serves the whole app (the static Next.js UI and the FastAPI brain). Caddy on the instance terminates
+# HTTPS. One-time setup: `./infra/aws-bootstrap.sh` creates the AWS pieces and writes these GitHub settings:
+#   vars     AWS_REGION, AWS_DEPLOY_ROLE_ARN, AWS_ECR_REPOSITORY, AWS_INSTANCE_ID, APP_URL
 #   secrets  DATABASE_URL_DIRECT  (Neon direct URL, used to load the policy corpus)
-# Until GCP_PROJECT_ID is set, the deploy job is skipped and only CI runs.
+# Until AWS_DEPLOY_ROLE_ARN is set, the deploy job is skipped and only CI runs.
 name: CI/CD
 
 on:
@@ -73,42 +72,41 @@ jobs:
           NEXT_PUBLIC_API_URL: ""
 
   deploy:
-    name: Deploy to Cloud Run
+    name: Deploy to AWS
     needs: [api, web]
     if: >-
       github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
-      vars.GCP_PROJECT_ID != ''
+      vars.AWS_DEPLOY_ROLE_ARN != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write  # short-lived Google credentials via Workload Identity Federation (no stored key)
+      id-token: write  # short-lived AWS credentials through GitHub OIDC (no stored key)
     environment:
-      name: production
-      url: ${{ steps.deploy.outputs.url }}
+      name: production  # the role trusts this environment only, and the environment admits only main
+      url: ${{ vars.APP_URL }}
     concurrency:
       group: deploy-production
       cancel-in-progress: false  # never cut a deployment off half way
     env:
-      REGION: ${{ vars.GCP_REGION }}
-      SERVICE: support-agent
-      IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/support/app:${{ github.sha }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      INSTANCE: ${{ vars.AWS_INSTANCE_ID }}
+      IMAGE: ${{ vars.AWS_ECR_REPOSITORY }}:${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0  # to see which files this push changed
-      - uses: google-github-actions/auth@v2
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: ${{ vars.GCP_DEPLOY_SA }}
-      - uses: google-github-actions/setup-gcloud@v2
-      - name: Log Docker in to Artifact Registry
-        run: gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
       - uses: docker/setup-buildx-action@v3
       - name: Build and push the image (UI + API, models baked in)
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
+          provenance: false  # one plain image per commit, so ECR's keep-3 rule counts images
           tags: ${{ env.IMAGE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -131,26 +129,30 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL_DIRECT }}
         run: docker run --rm -e DATABASE_URL "$IMAGE" python -m app.rag.ingest
 
-      # Request-based billing (CPU only while serving) and min-instances 0 keep the service inside Cloud Run's
-      # Always Free tier; MIN_INSTANCES=1 trades that for no cold starts. One instance keeps the in-process state
-      # (session locks, quota budget, live calls) consistent; WebSockets and SSE can run up to the 3600 s timeout.
-      - name: Deploy to Cloud Run
-        id: deploy
-        env:
-          MIN_INSTANCES: ${{ vars.MIN_INSTANCES || '0' }}
+      # The role may run one SSM document on one instance: support-agent-deploy (infra/aws/deploy-document.yaml)
+      # pulls the image, swaps the container, waits for /healthz and keeps Caddy serving HTTPS. One instance
+      # keeps the in-process state (session locks, quota budget, live calls) consistent.
+      - name: Roll out on the instance
         run: |
-          gcloud run deploy "$SERVICE" --image "$IMAGE" --region "$REGION" --quiet \
-            --service-account "${{ vars.GCP_RUNTIME_SA }}" --allow-unauthenticated \
-            --cpu 1 --memory 2Gi --cpu-throttling --cpu-boost --concurrency 50 --timeout 3600 \
-            --min-instances "$MIN_INSTANCES" --max-instances 1 \
-            --set-secrets "${{ vars.GCP_SECRETS }}"
-          echo "url=$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')" >> "$GITHUB_OUTPUT"
+          id="$(aws ssm send-command --document-name support-agent-deploy --instance-ids "$INSTANCE" \
+            --parameters "Image=$IMAGE" --comment "Deploy ${GITHUB_SHA::7}" --query Command.CommandId --output text)"
+          echo "SSM command $id"
+          status=Pending
+          for _ in $(seq 1 120); do
+            sleep 5
+            status="$(aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCE" \
+              --query Status --output text 2>/dev/null || echo Pending)"
+            case "$status" in Pending|InProgress|Delayed) ;; *) break ;; esac
+          done
+          aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCE" \
+            --query '[StandardOutputContent, StandardErrorContent]' --output text
+          [ "$status" = Success ] || { echo "::error::Deployment $status"; exit 1; }
 
       - name: Smoke test
         env:
-          URL: ${{ steps.deploy.outputs.url }}
+          URL: ${{ vars.APP_URL }}
         run: |
-          curl -fsS --retry 6 --retry-delay 10 --retry-all-errors "$URL/healthz"
+          curl -fsS --retry 12 --retry-delay 5 --retry-all-errors "$URL/healthz"
           echo
           curl -fsS "$URL/" | grep -q "<title>Acme Cloud Support</title>"
           echo "UI and API are live at $URL"

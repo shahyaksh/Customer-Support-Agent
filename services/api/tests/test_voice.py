@@ -69,8 +69,8 @@ def test_chat_text_is_made_speakable() -> None:
 
 def test_origin_check() -> None:
     assert voice.origin_allowed("http://localhost:3000", S)  # the dev UI, listed in ALLOWED_ORIGINS
-    assert voice.origin_allowed("https://support-agent-123.a.run.app", S, "support-agent-123.a.run.app")  # same origin
-    assert not voice.origin_allowed("https://evil.example", S, "support-agent-123.a.run.app")
+    assert voice.origin_allowed("https://18-118-203-51.sslip.io", S, "18-118-203-51.sslip.io")  # same origin
+    assert not voice.origin_allowed("https://evil.example", S, "18-118-203-51.sslip.io")
     assert not voice.origin_allowed(None, S)
 
 
