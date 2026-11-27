@@ -18,7 +18,7 @@ A customer-support AI agent with **streaming chat** and **live voice** that shar
 | Tools | `verify_identity` → `get_subscription` → `get_contract_status` → `get_incident_history` → `search_policies` (tier-filtered) → `execute_action` (credit, refund, callback, 2FA reset, payment link) · `create_handoff_ticket` |
 | Resilience | Timeouts, jittered retries, circuit breaker, model/provider failover, **free-tier quota budgeting**, keyword-search fallback, idempotent actions. A **Chaos menu** injects each failure live |
 | Observability | Waterfall of spans (OpenTelemetry GenAI attribute names), the exact masked prompt, Decision 1 probabilities against thresholds, retrieval scores, tokens, TTFT, cost, voice latencies, live quota usage |
-| Cost | $0: Gemini and Groq free tiers, Deepgram signup credit, Neon free tier, and one Cloud Run service inside Google Cloud's Always Free tier (CI/CD on GitHub Actions, free for public repos) |
+| Cost | $0 out of pocket: Gemini and Groq free tiers, Deepgram signup credit, Neon free tier, and one AWS `t3.small` (about $20 a month, paid from the AWS Free plan's credit). CI/CD on GitHub Actions is free for public repos |
 
 ## Architecture
 
@@ -27,7 +27,7 @@ A customer-support AI agent with **streaming chat** and **live voice** that shar
    │ ① chat:  POST /v1/chat ───► SSE (AI SDK v7 UI-message stream)
    │ ② voice: WS /v1/voice/ws ⇄ 16 kHz PCM up · 24 kHz PCM, the same UI parts and live captions down
    ▼
- FastAPI brain (one Cloud Run service: one container serves the UI and the API)
+ Caddy (HTTPS) → FastAPI brain (one container on one EC2 instance serves the UI and the API)
    LangGraph · tools · RAG · guardrails · tracer · quota budget · voice pipeline
    │      ├─► Deepgram Flux  wss://api.deepgram.com/v2/listen  (speech-to-text · end-of-turn · start-of-speech)
    │      └─► Deepgram Aura-2 wss://api.deepgram.com/v1/speak (text-to-speech, one flush per sentence)
@@ -138,7 +138,7 @@ The evals changed the design three times:
 - **Why our own pipeline, and only one model.** The voice layer went through three designs:
   1. A LiveKit Agents worker, which needed its own always-on service (about $31–36 a month of credit).
   2. Deepgram's Voice Agent API. Locally its managed LLM relayed each turn to the brain, and with its own context it **invented caller turns** ("My account number is AC123456", a made-up email). It also once told a caller **"Your contract renewal is being processed"** before anyone had done anything.
-  3. Now: the API drives Deepgram's streaming speech-to-text (Flux) and text-to-speech (Aura-2) itself. The only words spoken are the brain's, plus a fixed hold message. It runs the same way locally and on Cloud Run, with no public URL for Deepgram to call back. The browser never holds a Deepgram key.
+  3. Now: the API drives Deepgram's streaming speech-to-text (Flux) and text-to-speech (Aura-2) itself. The only words spoken are the brain's, plus a fixed hold message. It runs the same way locally and deployed, with no public URL for Deepgram to call back. The browser never holds a Deepgram key.
 - **Turn-taking:** Flux (`flux-general-en`, `eot_threshold` 0.7) ends turns on meaning, not silence. On a measured utterance Nova-3 split one sentence into three turns, cutting "and my code is…" off the account number; Flux made two natural ones. Its `Update` events give **word-by-word live captions**.
 - **Speaking:** the reply is spoken sentence by sentence as the brain streams it, with one Aura flush per sentence. That lets the server attribute audio to sentences and estimate exactly how much the caller has heard. The hold message ("One moment while I check that.") plays when the first tool starts.
 - **Barge-in:** Flux's `StartOfTurn` while the agent is talking clears Aura's queue and flushes the browser's audio at once. The stored reply is truncated to the sentences the caller heard, except while a confirmation is pending (rewriting state under a LangGraph `interrupt()` would break the resume, and the confirm card shows the full proposal).
@@ -163,8 +163,8 @@ Every turn has a trace. The tracer records spans for each Decision call, LLM att
 - **Calibrated judge plus code over an LLM tool-calling loop.** It is cheaper, faster and auditable, and a typical turn makes one generative call. Groq's gpt-oss native tool calling is also unreliable (no parallel tool calls, reported `tool_use_failed` errors). The planner is still generative for the long tail.
 - **Verify-then-stream for mid-confidence policy answers.** It adds about a second, but unverified policy claims are never shown.
 - **Local ONNX models over hosted embeddings.** Free, deterministic, no rate limits; the cost is about 1.3 GB images and roughly 150 MB of RAM.
-- **One Cloud Run instance that scales to zero.** It's free, but the first visit after idle waits about 5–10 s while the container starts. `max-instances 1` keeps the in-process state consistent (session locks, the quota budget, and the live-call registry that lets a chat reply be spoken on a call). State that must survive a restart lives in Postgres: conversations and checkpoints, traces, tickets and Chaos-menu flags. Scaling out would need Postgres advisory locks or Redis.
-- **The UI served by the API's container rather than a CDN.** One service, one URL, no cross-origin setup, and one deploy. A CDN would make the first page load instant while the API wakes, at the cost of a second host.
+- **One always-on instance over serverless.** There are no cold starts, and voice calls and streams have no request time limit. The costs are about $20 a month (from credit) and a few seconds of downtime per deploy, when the container is replaced and live calls drop. One instance keeps the in-process state consistent: session locks, the quota budget, and the live-call registry that lets a chat reply be spoken on a call. State that must survive a restart lives in Postgres: conversations and checkpoints, traces, tickets and Chaos-menu flags. Scaling out would need Postgres advisory locks or Redis.
+- **The UI served by the API's container rather than a CDN.** One service, one URL, no cross-origin setup, and one deploy. A CDN would make the first page load faster for distant visitors, at the cost of a second host.
 - **Cascaded voice (STT → brain → TTS) over speech-to-speech.** It shares one brain, one memory and per-stage metrics, at the cost of multi-second turns on tool-heavy requests versus sub-second for speech-to-speech models. The spoken filler covers the gap.
 - **Our own voice pipeline over a managed voice agent.** A managed agent is less code, but its own LLM has its own context and can say things the brain never decided. Owning turn-taking costs about 300 lines (`app/voice.py`) and buys one source of truth, word-by-word captions, and the same behaviour locally and in production.
 - **Quota budgeting on our side.** The budget is per instance. Another process sharing the key (an eval run, a laptop) is handled by the 429 cooldown, not prevented.
@@ -193,34 +193,53 @@ docker run -p 8080:8080 --env-file .env \
 ```
 
 Quality gates:
-- `services/api`: `pytest` (72 tests: chunking, domain rules, gate, playbooks, quota, full agent flows, conversational turns, tickets and the voice pipeline with fake sockets), `ruff check app tests evals`, `pyrefly check`.
+- `services/api`: `pytest` (73 tests: chunking, domain rules, gate, playbooks, quota, full agent flows, conversational turns, tickets and the voice pipeline with fake sockets), `ruff check app tests evals`, `pyrefly check`.
 - `apps/web`: `npm run lint && npm run build`.
 
-## Deploy (Cloud Run + Neon, $0)
+## Deploy (AWS EC2 + Neon)
 
-The whole app is one container (root `Dockerfile`): the Next.js UI is built to static files and served by the FastAPI brain, with the ONNX models baked in. It runs as a single Cloud Run service. Postgres is Neon's free tier.
+The whole app is one container (root `Dockerfile`): the Next.js UI is built to static files and served by the FastAPI brain, with the ONNX models baked in.
+- **Host:** one `t3.small` EC2 instance in `us-east-2` (Ohio), the same AWS region as the Neon database.
+- **HTTPS:** Caddy gets a Let's Encrypt certificate for `<elastic-ip>.sslip.io`. The browser needs HTTPS for the microphone.
+- **Database:** Neon's free tier.
 
 **CI/CD** (`.github/workflows/ci-cd.yml`):
 - Every push and pull request runs the API's lint, type check and tests, and the web app's lint and build.
-- A green push to `main` builds the image (on GitHub's runners, cached between runs), pushes it to Artifact Registry, deploys it to Cloud Run, and smoke-tests `/healthz` and the UI.
+- A green push to `main` does four things:
+  - builds the image on GitHub's runners, cached between runs;
+  - pushes it to ECR;
+  - rolls it out through Systems Manager Run Command;
+  - smoke-tests `/healthz` and the UI.
 - The policy corpus is reloaded when it or the chunker changed. That can also be triggered from **Run workflow**.
-- The workflow signs in to Google Cloud with Workload Identity Federation: short-lived tokens, valid for this repository's `main` branch only. No long-lived key exists.
+- The workflow signs in with GitHub OIDC, so no AWS key is stored anywhere:
+  - Only the `production` environment can assume the deploy role, and only `main` can deploy to that environment.
+  - The role can push to one ECR repository and run one SSM document (`infra/aws/deploy-document.yaml`) on one instance.
+  - That document's only parameter must be this account's ECR image with a commit-sha tag.
+  - The instance has no SSH port.
 
 One-time setup:
 1. **Neon:** create a project, and put its pooled and direct connection strings in `.env` as `NEON_DATABASE_URL` and `NEON_DATABASE_URL_DIRECT`.
-2. **Google Cloud:** install the gcloud CLI, sign in (`gcloud auth login`), then run `PROJECT=<project-id> ./infra/gcp-bootstrap.sh`. It does the following (values are read from `.env` and never printed):
-   - enables the APIs and creates an Artifact Registry repo that keeps only the 3 newest images;
-   - creates the runtime and deploy service accounts and the Workload Identity Federation link to GitHub;
-   - stores the keys in Secret Manager;
-   - writes the GitHub variables and secret the workflow needs.
-3. Deploy: `gh workflow run ci-cd.yml -f reload_corpus=true`. After that, every green push to `main` deploys.
+2. **AWS:** install the AWS CLI, sign in (`aws login`), then run `./infra/aws-bootstrap.sh`. Add `BUDGET_EMAIL=you@example.com` in front of the command for a cost alert. Values are read from `.env` and never printed. The script:
+   - creates an ECR repository that keeps only the 3 newest images;
+   - stores the keys as SecureString parameters under `/support-agent/` in Parameter Store;
+   - launches the instance: Amazon Linux 2023, IMDSv2 only, ports 80 and 443 only, an Elastic IP, and a role that can only pull the image and read those parameters;
+   - registers the deploy document and the GitHub OIDC role;
+   - writes the GitHub environment, variables and secret the workflow needs.
+3. **Deploy:** `gh workflow run ci-cd.yml -f reload_corpus=true`. After that, every green push to `main` deploys.
 
-Staying inside the Always Free tier:
-- **Cloud Run:** request-based billing, so CPU is charged only while serving. With scale to zero, 1 vCPU and 2 GiB, the free 180,000 vCPU-seconds and 360,000 GiB-seconds cover about 50 hours of active use a month. An open voice call counts as active the whole time.
-- **No cold starts:** `gh variable set MIN_INSTANCES --body 1` keeps one instance warm, paid from the trial credit (roughly $15–20 a month).
-- **Egress:** the region is `us-east5` (Columbus, Ohio), next to the Neon database in AWS `us-east-2` (Ohio). The free 1 GB a month of North America egress is about 350 minutes of agent speech.
-- **Secret Manager:** each secret keeps one active version (6 are free).
-- **Artifact Registry:** images share their large layers (dependencies and models), so the 3 kept images stay close to the 0.5 GB free allowance.
+Each deploy runs the SSM document on the instance. It installs Docker on first use, writes the keys to a root-only env file, swaps the app container once `/healthz` passes, and keeps Caddy running. Logs: `aws ssm start-session --target <instance-id>`, then `sudo docker logs -f app`. This needs the Session Manager plugin.
+
+Cost, paid from the AWS Free plan's $100 credit, which lasts until May 2027:
+
+| Item | Per month |
+|---|---|
+| `t3.small`, on demand. Unlimited CPU credits, but a mostly idle demo stays under the baseline, so they cost nothing extra | ≈ $15.20 |
+| Public IPv4 (the Elastic IP) | $3.65 |
+| 20 GB gp3 volume | $1.60 |
+| ECR (3 images), Parameter Store (standard tier), Systems Manager, under 100 GB of data out | ≈ $0 |
+| **Total** | **≈ $20.50** |
+
+The Free plan never bills a card. When the credit or the plan ends, AWS stops the resources unless the account is upgraded.
 
 ## Limitations and next steps
 
