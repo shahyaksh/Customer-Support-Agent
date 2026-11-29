@@ -22,18 +22,55 @@ A customer-support AI agent with **streaming chat** and **live voice** that shar
 
 ## Architecture
 
-```
- Browser · Next.js UI (static, served by the API) ── useChat · voice dock (AudioWorklet mic, Web Audio playback) · drawer
-   │ ① chat:  POST /v1/chat ───► SSE (AI SDK v7 UI-message stream)
-   │ ② voice: WS /v1/voice/ws ⇄ 16 kHz PCM up · 24 kHz PCM, the same UI parts and live captions down
-   ▼
- Caddy (HTTPS) → FastAPI brain (one container on one EC2 instance serves the UI and the API)
-   LangGraph · tools · RAG · guardrails · tracer · quota budget · voice pipeline
-   │      ├─► Deepgram Flux  wss://api.deepgram.com/v2/listen  (speech-to-text · end-of-turn · start-of-speech)
-   │      └─► Deepgram Aura-2 wss://api.deepgram.com/v1/speak (text-to-speech, one flush per sentence)
-   ▼                ▼
- Neon Postgres + pgvector        Gemini Decision 1 · Gemini Flash-Lite · Groq gpt-oss (optional)
- (chunks, checkpoints, actions, tickets, traces)
+```mermaid
+flowchart LR
+  subgraph browser["Browser · Next.js static UI"]
+    direction TB
+    chat["Chat<br/>AI SDK v7 useChat<br/>live steps · tool cards · confirm"]
+    dock["Voice dock<br/>mic → 16 kHz PCM<br/>24 kHz playback · live captions"]
+    drawer["Observability drawer<br/>traces · decisions · retrieval<br/>+ Chaos menu"]
+  end
+
+  subgraph ec2["AWS EC2 t3.small · us-east-2"]
+    caddy["Caddy<br/>HTTPS · Let's Encrypt"]
+    subgraph app["FastAPI brain · one container"]
+      sse["/v1/chat<br/>SSE stream"]
+      voice["/v1/voice/ws<br/>voice pipeline<br/>turn-taking · barge-in"]
+      runner["Turn runner<br/>one thread per session<br/>chat + voice share it"]
+      agent["LangGraph agent<br/>decide → plan → tools →<br/>assess → respond → confirm"]
+      tools["Tools<br/>verify · subscription · contract ·<br/>incidents · policies · action · ticket"]
+      rag["RAG<br/>hybrid search + RRF →<br/>local rerank → confidence gate"]
+      models["Model client<br/>failover · circuit breaker ·<br/>free-tier quota budget"]
+    end
+  end
+
+  subgraph ext["Managed APIs · free tiers"]
+    flux["Deepgram Flux<br/>speech-to-text · end-of-turn"]
+    aura["Deepgram Aura-2<br/>text-to-speech"]
+    judge["Gemini Decision 1<br/>calibrated judge"]
+    gen["Gemini 3.5 Flash-Lite<br/>Groq gpt-oss optional"]
+  end
+
+  db[("Neon Postgres + pgvector<br/>checkpoints · policy chunks ·<br/>mock CRM · actions · tickets · traces")]
+
+  chat -->|"POST /v1/chat · SSE parts back"| caddy
+  dock <-->|"WSS · PCM + UI parts"| caddy
+  caddy --> sse
+  caddy --> voice
+  sse --> runner
+  voice -->|"caller's turn as text"| runner
+  runner --> agent
+  agent --> tools
+  agent --> rag
+  agent --> models
+  voice <-->|"mic audio · transcripts"| flux
+  voice <-->|"reply sentences · audio"| aura
+  models --> judge
+  models --> gen
+  tools --> db
+  rag --> db
+  runner -->|"checkpoints"| db
+  runner -.->|"spans · decisions · scores"| drawer
 ```
 
 **One brain, two channels.** Voice adds only I/O: Deepgram turns speech into text and text back into speech, and the API decides turn-taking and barge-in from Flux's events. Prompts, memory, tools, RAG, guardrails and tracing all live in the API, keyed by `thread_id = session_id`. A customer who verifies in chat and switches to voice isn't asked again; the voice greeting picks up where the chat left off ("Welcome back, Carol…").
@@ -42,18 +79,22 @@ A customer-support AI agent with **streaming chat** and **live voice** that shar
 
 ### The agent graph
 
-```
-decide (Decision 1: one batched call → calibrated probabilities)
-  ├─ injection ≥ τ ──────────────► refuse (template)
-  ├─ off-topic ≥ τ ──────────────► polite decline (template)
-  ├─ wants a human / frustrated ─► escalate → ticket
-  ├─ ok · thanks · that's it ────► reply (template: no tools, no hold message, no ticket)
-  ├─ yes to an offered human ────► escalate → ticket (one per conversation; later requests update it)
-  ├─ stray / mis-heard word ─────► "Sorry, I didn't catch that"
-  ├─ gives email/account/code ───► verify (fast path: regex + spoken-digit normaliser, constant-time compare)
-  └─ plan ─ playbook (confident or merged ambiguous intent) │ generative planner (long tail)
-        → execute (tools run concurrently, live progress) → assess (retrieval gate + policy-as-code eligibility)
-        → respond (streamed, grounding-checked) → confirm (interrupt(); Approve/Decline or spoken yes/no) → execute_action → respond
+```mermaid
+flowchart LR
+  turn(["Customer turn<br/>typed or spoken"]) --> decide
+  decide{{"decide<br/>Decision 1 · one batched call<br/>injection · scope · intent ·<br/>dialogue act · frustration"}}
+  decide -->|"gives account or code"| verify
+  decide -->|"question"| plan
+  decide -->|"wants a human"| escalate
+  decide -->|"injection · off-topic ·<br/>ok · thanks"| respond
+  verify["verify<br/>regex + spoken digits<br/>constant-time compare"] -->|"pending question"| plan
+  plan["plan<br/>playbook per intent ·<br/>planner for the long tail"] --> execute
+  execute["execute<br/>tools in parallel<br/>live progress · retries"] --> assess
+  assess{{"assess<br/>confidence gate +<br/>policy-as-code eligibility"}} -->|"grounded"| respond
+  assess -->|"low confidence"| escalate
+  escalate["escalate<br/>one ticket per conversation"] --> respond
+  respond["respond<br/>streamed · grounding-checked"] -->|"proposal"| confirm
+  confirm{{"confirm<br/>interrupt() until<br/>Approve or a spoken yes"}} -->|"yes → execute_action"| respond
 ```
 
 - **Autonomy with a code gate.** Decision 1 chooses the intent and dialogue act with calibrated confidence. Playbooks give the minimum tool chain per intent, and the generative planner handles low-confidence requests. Pure code decides preconditions and eligibility: `customer_id` is never an LLM argument, and amounts come from `policy_rules.py`, never from model output.
@@ -66,6 +107,31 @@ decide (Decision 1: one batched call → calibrated probabilities)
 - **One ticket per conversation.** Later requests for a human add a note to the existing ticket. Priority follows the policy's plan and severity rules: a service problem or a request for urgency raises it.
 
 ## RAG and chunking choices
+
+```mermaid
+flowchart LR
+  subgraph ingest["Ingest · python -m app.rag.ingest"]
+    direction TB
+    docs["14 policy docs<br/>markdown + tier tags"] --> split["Split on H2/H3<br/>one clause per chunk<br/>recursive only past 350 tokens"]
+    split --> header["Breadcrumb + tiers<br/>prepended to embedded text<br/>clean text kept for citations"]
+    header --> embed["bge-small-en-v1.5<br/>local ONNX · 384-d"]
+  end
+
+  store[("Neon pgvector<br/>53 chunks<br/>HNSW + tsvector")]
+  embed --> store
+
+  subgraph query["Each turn"]
+    direction TB
+    q["Question<br/>+ intent-expanded query<br/>+ spoken readings"] --> sql["One SQL statement<br/>HNSW top-40 + full-text top-40<br/>tier filter → RRF k=60"]
+    sql --> rerank["Cross-encoder rerank<br/>MiniLM · local"]
+    rerank --> gate{{"Confidence gate<br/>rerank + Decision 1<br/>answerable"}}
+    gate -->|"high"| answer["Answer with citations"]
+    gate -->|"mid"| verified["Verify against sources,<br/>then stream"]
+    gate -->|"low"| esc["Clarify or escalate"]
+  end
+
+  store --> sql
+```
 
 **Corpus.** 14 synthetic but realistic policy documents: SLA and credits, refunds, failed payments, Enterprise renewals, security and 2FA, plans, billing, retention, support hours, acceptable use, and per-tier guides. Each section can narrow its tiers with `<!-- tiers: enterprise -->`.
 
@@ -202,6 +268,16 @@ The whole app is one container (root `Dockerfile`): the Next.js UI is built to s
 - **Host:** one `t3.small` EC2 instance in `us-east-2` (Ohio), the same AWS region as the Neon database.
 - **HTTPS:** Caddy gets a Let's Encrypt certificate for `<elastic-ip>.sslip.io`. The browser needs HTTPS for the microphone.
 - **Database:** Neon's free tier.
+
+```mermaid
+flowchart LR
+  push(["push to main"]) --> ci["GitHub Actions CI<br/>ruff · pyrefly · pytest<br/>lint · build"]
+  ci --> build["Build one image<br/>UI + API + ONNX models"]
+  build -->|"OIDC role · no stored keys"| ecr[("Amazon ECR<br/>keeps 3 images")]
+  build -->|"SSM Run Command<br/>one document, one instance"| ec2["EC2 t3.small<br/>pull · swap container ·<br/>wait for /healthz · Caddy HTTPS"]
+  ecr --> ec2
+  ec2 --> smoke(["smoke test<br/>/healthz + UI"])
+```
 
 **CI/CD** (`.github/workflows/ci-cd.yml`):
 - Every push and pull request runs the API's lint, type check and tests, and the web app's lint and build.
